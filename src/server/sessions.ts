@@ -12,6 +12,28 @@ import { NAVIGATE_COMMAND } from './tree.js';
 type DialogEntry = { request: PendingDialog; timer?: ReturnType<typeof setTimeout>; duringTurn: boolean; responding?: boolean };
 
 type SpawnFn = (cmd: string, args: string[], opts: JsonRecord) => ChildProcess;
+
+/**
+ * The connection a live session uses when it mirrors a Pi CLI session.
+ * Messages are the same JSON records Pi's RPC mode exchanges over
+ * stdin/stdout, sent as text frames on the bridge WebSocket.
+ */
+export type BridgeTransport = {
+  send: (message: unknown) => void;
+  close: (reason?: string) => void;
+};
+
+export type AttachedSessionOptions = {
+  bridge: BridgeTransport;
+  cwd: string;
+  sessionFile?: string | null;
+  sessionName?: string | null;
+  model?: ModelIdentity | null;
+  thinkingLevel?: string;
+  isStreaming?: boolean;
+  entries?: JsonRecord[];
+  contextUsage?: JsonRecord | null;
+};
 type PiMessageContent = string | Array<{ type: string; text?: string }>;
 type PiMessage = { role?: string; content?: PiMessageContent; usage?: JsonRecord; model?: string };
 /** A compaction Pi is running right now. `startedAt` is a Unix time in milliseconds. */
@@ -96,6 +118,7 @@ export class PiRpcSession {
   cwd: string;
   modelSpec: string;
   child: ChildProcess | null;
+  bridge: BridgeTransport | null;
   pid: number | null;
   createdAt: string;
   lastActiveAt: string;
@@ -136,24 +159,37 @@ export class PiRpcSession {
   private operationRevision = 0;
   private abortOperationRevision = 0;
 
-  constructor(manager: LiveSessionManager, opts: { id?: string; cwd: string; modelSpec?: string; sessionFile?: string | null; entries?: JsonRecord[]; sessionName?: string | null }) {
+  constructor(manager: LiveSessionManager, opts: {
+    id?: string;
+    cwd: string;
+    modelSpec?: string;
+    sessionFile?: string | null;
+    entries?: JsonRecord[];
+    sessionName?: string | null;
+    bridge?: BridgeTransport | null;
+    model?: ModelIdentity | null;
+    thinkingLevel?: string;
+    isStreaming?: boolean;
+    contextUsage?: JsonRecord | null;
+  }) {
     this.manager = manager;
     this.id = opts.id || makeId();
     this.cwd = opts.cwd;
     this.modelSpec = opts.modelSpec || '';
     this.child = null;
+    this.bridge = opts.bridge || null;
     this.pid = null;
     this.createdAt = new Date().toISOString();
     this.lastActiveAt = this.createdAt;
-    this.isStreaming = false;
+    this.isStreaming = !!opts.isStreaming;
     this.entries = [];
     const parsed = parseModelSpecToModel(this.modelSpec);
-    this.model = parsed.model;
-    this.thinkingLevel = parsed.level || 'off';
+    this.model = opts.model ? normalizeModel(opts.model) : parsed.model;
+    this.thinkingLevel = opts.thinkingLevel || parsed.level || 'off';
     this.sessionFile = opts.sessionFile || null;
     this.sessionName = opts.sessionName || null;
     if (opts.entries && opts.entries.length) this.entries = opts.entries;
-    this.contextUsage = null;
+    this.contextUsage = opts.contextUsage && typeof opts.contextUsage === 'object' ? opts.contextUsage : null;
     this.pending = new Map();
     this.stdoutBuffer = '';
     this.terminating = false;
@@ -182,6 +218,7 @@ export class PiRpcSession {
       pendingInteractionCount: this.pendingDialogs.size,
       abortState: this.abortState,
       compaction: this.compaction,
+      attached: !!this.bridge,
     };
   }
 
@@ -310,6 +347,10 @@ export class PiRpcSession {
   }
 
   async start() {
+    if (this.bridge) {
+      this.probeInitialState(0);
+      return;
+    }
     if (!fs.existsSync(this.cwd) || !fs.statSync(this.cwd).isDirectory()) {
       throw new Error(`Directory not found: ${this.cwd}`);
     }
@@ -373,15 +414,19 @@ export class PiRpcSession {
     // not fail session creation if unavailable, and a response landing after
     // the 5s ack timeout is still applied (handleResponse processes every
     // response regardless of pending state).
+    this.probeInitialState(250);
+  }
+
+  /** Ask Pi for its starting state and stats once it can answer. */
+  private probeInitialState(delayMs: number) {
     setTimeout(() => {
       this.send({ type: 'get_state' }, { timeoutMs: 5000 }).catch(() => {});
       this.send({ type: 'get_session_stats' }, { timeoutMs: 5000 }).catch(() => {});
-    }, 250);
+    }, delayMs);
   }
 
   send(command: RpcCommand, opts: { timeoutMs?: number } = {}) {
-    const child = this.child;
-    if (!child || !child.stdin!.writable || this.terminating) {
+    if (this.terminating || (!this.bridge && (!this.child || !this.child.stdin!.writable))) {
       return Promise.reject(new Error('Pi RPC session is not running'));
     }
     const id = command.id || `cmd_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
@@ -394,30 +439,44 @@ export class PiRpcSession {
         reject(new Error(`RPC command timed out: ${outbound.type}`));
       }, timeoutMs);
       this.pending.set(id, { resolve, reject, timer, command: outbound.type });
-      try {
-        child.stdin!.write(JSON.stringify(outbound) + '\n', (err: Error | null | undefined) => {
-          if (err) {
-            clearTimeout(timer);
-            this.pending.delete(id);
-            reject(err);
-          }
-        });
-      } catch (e) {
-        clearTimeout(timer);
-        this.pending.delete(id);
-        reject(e);
-      }
+      this.writeTransport(outbound, (err) => {
+        if (err) {
+          clearTimeout(timer);
+          this.pending.delete(id);
+          reject(err);
+        }
+      });
     });
   }
 
-  /** Pi never acknowledges UI replies. Success means stdin delivery only. */
-  private writeDialogResponse(command: RpcCommand) {
-    const child = this.child;
-    if (!child?.stdin?.writable || this.terminating) return Promise.reject(new Error('Pi RPC session is not running'));
-    return new Promise<void>((resolve, reject) => {
+  /** Write one JSON record to the running Pi child or the attached CLI session. */
+  private writeTransport(record: RpcCommand, cb: (err?: Error | null) => void) {
+    if (this.bridge) {
       try {
-        child.stdin!.write(JSON.stringify(command) + '\n', (err) => err ? reject(err) : resolve());
-      } catch (error) { reject(error); }
+        this.bridge.send(record);
+        cb(null);
+      } catch (e) {
+        cb(e instanceof Error ? e : new Error(String(e)));
+      }
+      return;
+    }
+    const child = this.child;
+    if (!child?.stdin?.writable || this.terminating) {
+      cb(new Error('Pi RPC session is not running'));
+      return;
+    }
+    try {
+      child.stdin.write(JSON.stringify(record) + '\n', cb);
+    } catch (e) {
+      cb(e instanceof Error ? e : new Error(String(e)));
+    }
+  }
+
+  /** Pi never acknowledges UI replies. Success means delivery only. */
+  private writeDialogResponse(command: RpcCommand) {
+    if (this.terminating || (!this.bridge && !this.child?.stdin?.writable)) return Promise.reject(new Error('Pi RPC session is not running'));
+    return new Promise<void>((resolve, reject) => {
+      this.writeTransport(command, (err) => err ? reject(err) : resolve());
     });
   }
 
@@ -597,9 +656,16 @@ export class PiRpcSession {
     }
     if (event.contextUsage) this.contextUsage = event.contextUsage;
     if (event.sessionFile) this.sessionFile = event.sessionFile;
-    if (type === 'session_name' && event.name) {
-      if (!this.setSessionName(event.name)) return;
-      event.name = this.sessionName || event.name;
+    if (type === 'model_select' && event.model) this.model = normalizeModel(event.model);
+    if ((type === 'thinking_level_changed' || type === 'thinking_level_select') && (event.level || event.thinkingLevel)) {
+      this.thinkingLevel = String(event.level ?? event.thinkingLevel);
+    }
+    if (type === 'session_name' || type === 'session_info_changed') {
+      if (event.name) {
+        if (!this.setSessionName(event.name)) return;
+        event.name = this.sessionName || event.name;
+      }
+      event.type = 'session_name';
     }
 
     if ((type === 'message_start' || type === 'message_end') && event.message) {
@@ -702,6 +768,10 @@ export class PiRpcSession {
       pending.reject(new Error(`Session terminated: ${reason}`));
     }
     this.pending.clear();
+    if (this.bridge) {
+      try { this.bridge.close(reason); } catch {}
+      return;
+    }
     if (!this.child || this.child.exitCode !== null) return;
     try { this.child.kill('SIGTERM'); } catch {}
     await new Promise((resolve) => setTimeout(resolve, 1500));
@@ -710,7 +780,50 @@ export class PiRpcSession {
     }
   }
 
-  handleExit(code: number | null, signal: string | null, err?: { message?: string }) {
+  /** Refresh the session from the extension after a session switch, fork, or tree move. */
+  applyBridgeState(state: JsonRecord) {
+    const nextFile = typeof state.sessionFile === 'string' && state.sessionFile
+      ? path.resolve(expandHome(state.sessionFile))
+      : (state.sessionFile === null ? null : this.sessionFile);
+    const fileChanged = nextFile !== this.sessionFile;
+    if (fileChanged) {
+      this.sessionFile = nextFile;
+      this.sessionName = null;
+      this.titleSet = false;
+      this.userMessages = [];
+      this.compaction = null;
+      this.streamingReply = null;
+      this.clearDialogs('session_changed');
+    }
+    if (typeof state.cwd === 'string' && state.cwd.trim()) this.cwd = path.resolve(expandHome(state.cwd));
+    if (Object.prototype.hasOwnProperty.call(state, 'sessionName')) {
+      const name = typeof state.sessionName === 'string' ? state.sessionName.trim() : '';
+      if (name && !isGenericSessionName(name)) {
+        this.sessionName = name;
+        this.titleSet = true;
+      } else if (fileChanged) {
+        this.sessionName = null;
+      }
+    }
+    if (state.model) this.model = normalizeModel(state.model);
+    if (typeof state.thinkingLevel === 'string' && state.thinkingLevel) this.thinkingLevel = state.thinkingLevel;
+    if (typeof state.isStreaming === 'boolean') this.isStreaming = state.isStreaming;
+    if (state.contextUsage && typeof state.contextUsage === 'object') this.contextUsage = state.contextUsage as JsonRecord;
+    if (Array.isArray(state.entries)) {
+      this.entries = state.entries as JsonRecord[];
+      this.streamingReply = null;
+      this.historyEpoch++;
+    }
+    this.touch(false);
+    this.manager.broadcast({ type: 'live_session_snapshot', sessionId: this.id, ...this.snapshot() });
+    this.manager.broadcastUpdated(this.id);
+  }
+
+  handleBridgeDisconnect(reason = 'bridge_disconnected') {
+    this.handleExit(0, null, undefined, reason);
+  }
+
+  handleExit(code: number | null, signal: string | null, err?: { message?: string }, reasonOverride?: string) {
     if (this.exitCode !== null) return;
     this.exitCode = code;
     this.compaction = null;
@@ -720,7 +833,7 @@ export class PiRpcSession {
       pending.reject(err || new Error(`Pi process exited (${signal || code})`));
     }
     this.pending.clear();
-    this.manager.removeExited(this.id, err?.message || `process_exit:${signal || code}`);
+    this.manager.removeExited(this.id, reasonOverride || err?.message || `process_exit:${signal || code}`);
   }
 }
 
@@ -756,6 +869,25 @@ export class LiveSessionManager {
   }
   hasPendingResume(sessionFile: string) { return this.pendingResumes.has(path.resolve(sessionFile)); }
   hasTerminatingResume(sessionFile: string) { return this.terminatingResumes.has(path.resolve(sessionFile)); }
+  attach(opts: AttachedSessionOptions) {
+    const resolved = path.resolve(expandHome(opts.cwd || process.cwd()));
+    const session = new PiRpcSession(this, {
+      cwd: resolved,
+      modelSpec: '',
+      sessionFile: opts.sessionFile || null,
+      sessionName: opts.sessionName || null,
+      entries: opts.entries,
+      bridge: opts.bridge,
+      model: opts.model || null,
+      thinkingLevel: opts.thinkingLevel,
+      isStreaming: opts.isStreaming,
+      contextUsage: opts.contextUsage || null,
+    });
+    this.sessions.set(session.id, session);
+    this.broadcast({ type: 'live_session_created', session: session.metadata() });
+    void session.start().catch(() => {});
+    return session;
+  }
   async create({ cwd, model }: { cwd?: string; model?: string }) {
     const resolved = path.resolve(expandHome(cwd || process.cwd()));
     const session = new PiRpcSession(this, { cwd: resolved, modelSpec: (model || '').trim() });

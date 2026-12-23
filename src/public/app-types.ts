@@ -48,6 +48,8 @@ export type LiveSession = {
   createdAt?: string;
   lastActiveAt?: string;
   contextUsage?: UsageRecord;
+  /** True when this live tab mirrors a Pi CLI session instead of owning a Pi child process. */
+  attached?: boolean;
 };
 
 export type UsageRecord = {

@@ -26,7 +26,7 @@ import { SESSION_COOKIE_NAME, SESSION_REFRESH_THRESHOLD_SECONDS, buildSessionCoo
 import { completeDirectories } from './path-completion.js';
 import { searchFiles } from './file-completion.js';
 import { getAvailableModels, modelLabel, normalizeModel, parseModelSpecToModel, parsePiListModels, _clearModelListCacheForTest, _setExecFileForTest } from './model-utils.js';
-import { LiveSessionManager, PiRpcSession, isGenericSessionName, liveManager, makeId, _setSpawnPiForTest } from './sessions.js';
+import { LiveSessionManager, PiRpcSession, isGenericSessionName, liveManager, makeId, _setSpawnPiForTest, type BridgeTransport } from './sessions.js';
 import { NAVIGATE_COMMAND, NAVIGATION_MARKER_TYPE, flattenTree, isTreeNavigationInProgress, leafDescendsFrom, navigateTree, pathFromRoot, selectNavigationTarget } from './tree.js';
 
 type TauWs = WsType & { isAlive?: boolean };
@@ -244,16 +244,37 @@ async function handleRpcCommand(command: RpcCommand): Promise<RpcResponse> {
     const name = (command.name || '').trim();
     if (!name) return error('Name cannot be empty');
     const session = command.sessionId ? liveManager.get(command.sessionId) : null;
+    if (session?.bridge) {
+      try {
+        const resp = await session.send({ type: 'set_session_name', name }, { timeoutMs: 6000 });
+        if (resp.success === false) return error(String(resp.error || 'Pi refused to rename the session'));
+      } catch (e) { return error(errorMessage(e)); }
+      updateLiveSessionName(session, name);
+      return success({ name });
+    }
     let resolvedFile = null;
     const targetFile = command.filePath || session?.sessionFile;
     if (targetFile) {
-      try { resolvedFile = appendSessionName(targetFile, name); } catch (e) { return error(errorMessage(e)); }
+      try { resolvedFile = resolveSessionFile(targetFile); } catch (e) { return error(errorMessage(e)); }
     }
     const matchingLive = resolvedFile
       ? Array.from(liveManager.sessions.values()).find((s) => s.sessionFile && path.resolve(s.sessionFile) === resolvedFile)
       : null;
-    if (session) updateLiveSessionName(session, name);
-    else if (matchingLive) updateLiveSessionName(matchingLive, name);
+    const liveTarget = session || matchingLive;
+    if (liveTarget?.bridge) {
+      try {
+        const resp = await liveTarget.send({ type: 'set_session_name', name }, { timeoutMs: 6000 });
+        if (resp.success === false) return error(String(resp.error || 'Pi refused to rename the session'));
+      } catch (e) { return error(errorMessage(e)); }
+      updateLiveSessionName(liveTarget, name);
+      return success({ name });
+    }
+    if (resolvedFile) {
+      try {
+        fs.appendFileSync(resolvedFile, JSON.stringify({ type: 'session_info', name, timestamp: new Date().toISOString() }) + '\n');
+      } catch (e) { return error(errorMessage(e)); }
+    }
+    if (liveTarget) updateLiveSessionName(liveTarget, name);
     else if (!resolvedFile) return error('sessionId or filePath required');
     return success({ name });
   }
@@ -902,6 +923,7 @@ function computeUrls(port: number) {
 
 const server = http.createServer(serveStaticFile);
 const wss = new WebSocketServer({ noServer: true });
+const bridgeWss = new WebSocketServer({ noServer: true });
 
 server.on('upgrade', (request: IncomingMessage, socket: Socket, head: Buffer) => {
   if (!isAllowedApiOrigin(request)) {
@@ -915,7 +937,101 @@ server.on('upgrade', (request: IncomingMessage, socket: Socket, head: Buffer) =>
     return;
   }
   if (request.url === '/ws') wss.handleUpgrade(request, socket, head, (ws: TauWs) => wss.emit('connection', ws, request));
+  else if (request.url === '/ws/bridge') bridgeWss.handleUpgrade(request, socket, head, (ws: TauWs) => bridgeWss.emit('connection', ws, request));
   else socket.destroy();
+});
+
+// Pi CLI sessions that load tau-bridge.ts connect here. Each connection
+// mirrors one running CLI session: the extension sends the same JSON records
+// Pi's RPC mode uses, and Tau forwards the same RPC commands back.
+bridgeWss.on('connection', (ws: TauWs) => {
+  let session: PiRpcSession | null = null;
+  let attaching = false;
+  const queued: string[] = [];
+  let detachRequested = false;
+  const transport: BridgeTransport = {
+    send(message) {
+      if (ws.readyState !== WebSocket.OPEN) throw new Error('Bridge connection is closed');
+      ws.send(JSON.stringify(message));
+    },
+    close(reason = 'closed') {
+      detachRequested = true;
+      try {
+        if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'bridge_detach', reason }));
+      } catch {}
+      try { ws.close(1000, 'detached'); } catch {}
+    },
+  };
+  const route = (raw: string, msg: JsonRecord) => {
+    if (!session) return;
+    if (msg.type === 'bridge_state' && msg.state && typeof msg.state === 'object') {
+      session.applyBridgeState(msg.state as JsonRecord);
+      return;
+    }
+    session.handleLine(raw);
+  };
+  const attach = async (hello: JsonRecord) => {
+    const cwd = typeof hello.cwd === 'string' && hello.cwd.trim() ? path.resolve(expandHome(hello.cwd)) : '';
+    if (!cwd) {
+      try { ws.send(JSON.stringify({ type: 'bridge_error', error: 'cwd required' })); } catch {}
+      try { ws.close(1008, 'cwd required'); } catch {}
+      return;
+    }
+    const sessionFile = typeof hello.sessionFile === 'string' && hello.sessionFile ? path.resolve(expandHome(hello.sessionFile)) : null;
+    const existing = sessionFile ? liveManager.findBySessionFile(sessionFile) : null;
+    if (existing) await liveManager.delete(existing.id, 'replaced_by_bridge');
+    if (ws.readyState !== WebSocket.OPEN) return;
+    session = liveManager.attach({
+      bridge: transport,
+      cwd,
+      sessionFile,
+      sessionName: typeof hello.sessionName === 'string' ? hello.sessionName : null,
+      model: normalizeModel(hello.model),
+      thinkingLevel: typeof hello.thinkingLevel === 'string' ? hello.thinkingLevel : 'off',
+      isStreaming: hello.isStreaming === true,
+      entries: Array.isArray(hello.entries) ? hello.entries as JsonRecord[] : [],
+      contextUsage: hello.contextUsage && typeof hello.contextUsage === 'object' ? hello.contextUsage as JsonRecord : null,
+    });
+    try { ws.send(JSON.stringify({ type: 'bridge_ready', sessionId: session.id })); } catch {}
+    while (queued.length) {
+      const raw = queued.shift()!;
+      try {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') route(raw, parsed as JsonRecord);
+      } catch {}
+    }
+  };
+  ws.on('message', (data: Buffer) => {
+    const raw = data.toString();
+    let msg: JsonRecord;
+    try {
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object') return;
+      msg = parsed as JsonRecord;
+    } catch { return; }
+    if (msg.type === 'bridge_hello') {
+      if (session || attaching) return;
+      attaching = true;
+      attach(msg).catch((e) => {
+        try {
+          if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'bridge_error', error: errorMessage(e) }));
+        } catch {}
+        try { ws.close(1011, 'attach failed'); } catch {}
+      }).finally(() => { attaching = false; });
+      return;
+    }
+    if (attaching) { queued.push(raw); return; }
+    if (!session) return;
+    route(raw, msg);
+  });
+  ws.on('close', () => {
+    queued.length = 0;
+    if (session && liveManager.sessions.has(session.id)) {
+      session.handleBridgeDisconnect(detachRequested ? 'detached' : 'bridge_disconnected');
+    }
+    session = null;
+  });
+  ws.on('error', () => { try { ws.terminate(); } catch {} });
 });
 
 wss.on('connection', (ws: TauWs) => {
@@ -971,6 +1087,7 @@ async function shutdown(signal: string) {
   shuttingDown = true;
   console.log(`\n[Tau] Shutting down (${signal}); terminating ${liveManager.sessions.size} Pi session(s)...`);
   try { wss.close(); } catch {}
+  try { bridgeWss.close(); } catch {}
   await liveManager.shutdown();
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 2500).unref();
@@ -1038,6 +1155,7 @@ export {
   serveStaticFile,
   server,
   wss,
+  bridgeWss,
   computeUrls,
   listen,
   startCli,

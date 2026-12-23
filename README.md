@@ -73,6 +73,37 @@ pi-tau-web-server --host 127.0.0.1 --port 3001 --open
 TAU_PORT=3001 TAU_HOST=0.0.0.0 TAU_PROJECTS_DIR="$HOME/projects" pi-tau-web-server
 ```
 
+## Mirror a live Pi CLI session
+
+Tau can show a Pi session that is running in its normal terminal interface.
+Keep Tau running and load the mirror extension in Pi:
+
+```bash
+pi install npm:pi-tau-web-server
+```
+
+Or add the extension file to the `extensions` list in
+`~/.pi/agent/settings.json`:
+
+```json
+{
+  "extensions": ["/path/to/pi-tau-web-server/src/pi-extension/tau-bridge.ts"]
+}
+```
+
+The session in your Pi terminal then appears in Tau like any other live
+session. You can read it, send messages, switch model and thinking level,
+compact, and use the session tree from the browser.
+
+- Closing that Tau tab stops mirroring. The Pi terminal session keeps running.
+- In Pi's terminal, `/tau-mirror status`, `/tau-mirror connect`, and
+  `/tau-mirror disconnect` show or change the connection.
+- Tau reads the server address from the `tau` section of Pi's
+  `settings.json`. Set `TAU_BRIDGE_URL` to use another address, and
+  `TAU_USER` / `TAU_PASS` when Tau requires a login.
+- Questions and permission prompts from Pi extensions stay in the terminal,
+  and the auto-compaction setting is changed in Pi, not from the Tau page.
+
 ## Containers
 
 The container launcher runs one isolated Tau service per instance name. Docker

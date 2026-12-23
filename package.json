@@ -55,6 +55,11 @@
   },
   "type": "module",
   "main": "./bin/tau.js",
+  "pi": {
+    "extensions": [
+      "./src/pi-extension/tau-bridge.ts"
+    ]
+  },
   "bin": {
     "pi-tau-web-server": "./bin/tau.js"
   },

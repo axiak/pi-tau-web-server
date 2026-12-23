@@ -615,6 +615,7 @@ function liveTabSignature(session: LiveSession) {
     session.modelSpec || '',
     sessionIsBusy(session) ? 'streaming' : 'idle',
     pendingInteractionCount(session.id),
+    session.attached ? 'attached' : '',
   ].join('\u001f');
 }
 
@@ -641,7 +642,7 @@ function renderLiveTabs() {
     }
     seen.add(session.id);
     tab.classList.toggle('active', session.id === activeLiveSessionId);
-    tab.title = `${session.cwd || ''}${session.modelSpec ? ` • ${session.modelSpec}` : ''}`;
+    tab.title = `${session.cwd || ''}${session.modelSpec ? ` • ${session.modelSpec}` : ''}${session.attached ? ' • mirrored from Pi CLI' : ''}`;
     const signature = liveTabSignature(session);
     if (tab.dataset.signature !== signature) {
       tab.dataset.signature = signature;
@@ -783,7 +784,12 @@ async function closeLiveSession(id: string) {
   const session = liveSessions.find(s => s.id === id);
   if (!session) return;
   const hasQueuedMessages = messageQueue.some(cmd => cmd.sessionId === id);
-  if (session.isStreaming || hasQueuedMessages) {
+  if (session.attached) {
+    const reason = session.isStreaming || hasQueuedMessages
+      ? 'Stop mirroring this Pi CLI session in Tau? The Pi CLI session keeps running, and any queued messages are discarded.'
+      : 'Stop mirroring this Pi CLI session in Tau? The Pi CLI session keeps running.';
+    if (!confirm(reason)) return;
+  } else if (session.isStreaming || hasQueuedMessages) {
     const reason = session.isStreaming && hasQueuedMessages
       ? 'This Tau tab is streaming and has queued unsent messages. Close it, terminate the Pi session, and discard the queue?'
       : session.isStreaming
